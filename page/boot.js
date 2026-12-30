@@ -49,10 +49,17 @@
     // 没有桥接时页面照样能用。
   }
 
+  let serviceUrl = "";
   try {
     const options = await window.magpie?.options?.get?.();
     const value = Number(options?.port);
     if (Number.isInteger(value) && value > 0 && value < 65536) port = value;
+    // 云端适配：options.serviceUrl 指向外部部署的指纹服务（https），
+    // 优先于 magpie 给的本机服务地址。1API 这类门户代理下，
+    // 跳转到容器内服务路径会被门户登录拦截，外部地址不受影响。
+    if (typeof options?.serviceUrl === "string" && /^https:\/\//.test(options.serviceUrl)) {
+      serviceUrl = options.serviceUrl;
+    }
   } catch {
     // 用声明的默认端口。
   }
@@ -87,7 +94,7 @@
   retry.hidden = false;
   retry.addEventListener("click", () => location.reload());
 
-  let base = service;
+  let base = serviceUrl || service;
   if (!base) {
     const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
     const local = !host || host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host);
@@ -105,17 +112,42 @@
     }, 5000);
   }
 
+  // 云端门户（如 1API）用 cookie 鉴权：沙盒 iframe 自己跳转时
+  // cookie 不会被带上，门户返回登录拦截页。改走 magpie.open
+  // 在浏览器新标签顶层打开，cookie 正常发送，服务页能加载。
+  const host = String(location.hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+  const localHost = !host || host === "localhost" || host.endsWith(".localhost") || host === "::1" || /^127\./.test(host);
+  const openTop = () => {
+    const url = base + (base.includes("?") ? "&" : "?") + query.toString();
+    if (window.magpie?.open) {
+      window.magpie.open(url).catch(() => go(base));
+    } else {
+      go(base);
+    }
+  };
+
   // 菜单项可能在页面注册处理函数之后才送到：收到后带着供应商重新跳转。
   try {
     window.magpie?.onAction?.((action) => {
       const id = action?.provider?.id;
       if (!id) return;
       query.set("provider", id);
-      go(base);
+      if (localHost) go(base);
+      else openTop();
     });
   } catch {
     // 旧版 magpie 没有菜单项。
   }
 
-  go(base);
+  if (localHost) {
+    go(base);
+  } else {
+    said.textContent = lang === "zh"
+      ? "点下面的按钮在新标签打开模型指纹检测（云端门户需要在顶层页面带登录状态）。"
+      : "Open Fingerprint Lab in a new tab (the cloud portal needs its login cookie, which only a top-level page sends).";
+    retry.textContent = lang === "zh" ? "打开模型指纹检测" : "Open Fingerprint Lab";
+    const fresh = retry.cloneNode(true);
+    retry.replaceWith(fresh);
+    fresh.addEventListener("click", openTop);
+  }
 })();
