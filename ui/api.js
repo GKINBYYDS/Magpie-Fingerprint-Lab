@@ -48,33 +48,13 @@ function transport(method, path, { body, query } = {}) {
     const onMsg = (event) => {
       if (event.data && event.data.cb === id && event.data.fplab) done(event.data.fplab.status, event.data.fplab.data);
     };
-    if (method === "GET") {
-      window[id] = ({ status, data }) => done(status, data);
-      const url = urlOf(path, { ...query, __cb: id, __key: KEY });
-      const script = document.createElement("script");
-      script.src = url.toString();
-      script.onerror = () => { cleanup(); reject(new ApiError("network", 0)); };
-      script.onload = () => script.remove();
-      document.head.appendChild(script);
-    } else {
+
+      // 请求走新标签页 GET 导航（唯一能带门户 cookie 的方式），
+      // 结果页 postMessage 回来后自关。
       window.addEventListener("message", onMsg);
-      const frame = document.createElement("iframe");
-      frame.name = id; frame.style.display = "none";
-      document.body.appendChild(frame);
-      const form = document.createElement("form");
-      form.method = "POST"; form.target = id;
-      form.action = urlOf(path, query).toString();
-      const field = (name, value) => {
-        const input = document.createElement("input");
-        input.type = "hidden"; input.name = name; input.value = value;
-        form.appendChild(input);
-      };
-      field("__cb", id); field("__key", KEY); field("__method", method);
-      field("__json", JSON.stringify(body ?? {}));
-      document.body.appendChild(form);
-      form.submit();
-      setTimeout(() => { form.remove(); frame.remove(); }, 5000);
-    }
+      const url = urlOf(path, { ...query, __cb: id, __key: KEY, __method: method, __pop: 1, __json: JSON.stringify(body ?? {}) });
+      const win = window.open(url.toString(), "_blank");
+      if (!win) { cleanup(); reject(new ApiError("popup blocked", 0)); }
   });
 }
 
@@ -89,7 +69,7 @@ const del = (path) => request("DELETE", path);
 const enc = encodeURIComponent;
 
 export const api = {
-  bootstrap: () => get("bootstrap"),
+  bootstrap: () => window.__FPLAB_BOOTSTRAP__ ? Promise.resolve(window.__FPLAB_BOOTSTRAP__) : get("bootstrap"),
   patchSettings: (part) => patch("settings", part),
   getNotify: () => get("notify"),
   saveNotify: (body) => request("PUT", "notify", { body }),

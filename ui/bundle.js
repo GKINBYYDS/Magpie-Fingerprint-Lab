@@ -1315,44 +1315,12 @@
       const onMsg = (event) => {
         if (event.data && event.data.cb === id && event.data.fplab) done(event.data.fplab.status, event.data.fplab.data);
       };
-      if (method === "GET") {
-        window[id] = ({ status, data: data2 }) => done(status, data2);
-        const url = urlOf(path, { ...query, __cb: id, __key: KEY });
-        const script = document.createElement("script");
-        script.src = url.toString();
-        script.onerror = () => {
-          cleanup();
-          reject(new ApiError("network", 0));
-        };
-        script.onload = () => script.remove();
-        document.head.appendChild(script);
-      } else {
-        window.addEventListener("message", onMsg);
-        const frame3 = document.createElement("iframe");
-        frame3.name = id;
-        frame3.style.display = "none";
-        document.body.appendChild(frame3);
-        const form = document.createElement("form");
-        form.method = "POST";
-        form.target = id;
-        form.action = urlOf(path, query).toString();
-        const field2 = (name, value) => {
-          const input = document.createElement("input");
-          input.type = "hidden";
-          input.name = name;
-          input.value = value;
-          form.appendChild(input);
-        };
-        field2("__cb", id);
-        field2("__key", KEY);
-        field2("__method", method);
-        field2("__json", JSON.stringify(body ?? {}));
-        document.body.appendChild(form);
-        form.submit();
-        setTimeout(() => {
-          form.remove();
-          frame3.remove();
-        }, 5e3);
+      window.addEventListener("message", onMsg);
+      const url = urlOf(path, { ...query, __cb: id, __key: KEY, __method: method, __pop: 1, __json: JSON.stringify(body ?? {}) });
+      const win = window.open(url.toString(), "_blank");
+      if (!win) {
+        cleanup();
+        reject(new ApiError("popup blocked", 0));
       }
     });
   }
@@ -1365,7 +1333,7 @@
   var del = (path) => request("DELETE", path);
   var enc = encodeURIComponent;
   var api = {
-    bootstrap: () => get("bootstrap"),
+    bootstrap: () => window.__FPLAB_BOOTSTRAP__ ? Promise.resolve(window.__FPLAB_BOOTSTRAP__) : get("bootstrap"),
     patchSettings: (part) => patch("settings", part),
     getNotify: () => get("notify"),
     saveNotify: (body) => request("PUT", "notify", { body }),
