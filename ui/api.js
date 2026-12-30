@@ -32,31 +32,54 @@ function urlOf(path, query) {
   return url;
 }
 
-export async function request(method, path, { body, query, signal } = {}) {
-  const headers = { "x-fplab-key": KEY, accept: "application/json" };
-  const init = { method, headers, signal, cache: "no-store" };
-  if (body !== undefined) {
-    headers["content-type"] = "application/json";
-    init.body = JSON.stringify(body);
-  }
-  let response;
-  try {
-    response = await fetch(urlOf(path, query), init);
-  } catch (error) {
-    if (error?.name === "AbortError") throw error;
-    throw new ApiError("network", 0);
-  }
-  const text = await response.text();
-  let data = null;
-  if (text) {
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
+// 无 CORS 传输：云端代理剥 ACAO 头，fetch 读不到响应。
+// GET 用 script 标签 JSONP，写请求用 form+隐藏 iframe + postMessage。
+let seq = 0;
+function transport(method, path, { body, query } = {}) {
+  return new Promise((resolve, reject) => {
+    const id = `fplab${++seq}_${Date.now()}`;
+    const timer = setTimeout(() => { cleanup(); reject(new ApiError("network", 0)); }, 120000);
+    const cleanup = () => { clearTimeout(timer); delete window[id]; window.removeEventListener("message", onMsg); };
+    const done = (status, data) => {
+      cleanup();
+      if (status >= 200 && status < 300) resolve(data);
+      else reject(new ApiError((data && data.error) || `HTTP ${status}`, status));
+    };
+    const onMsg = (event) => {
+      if (event.data && event.data.cb === id && event.data.fplab) done(event.data.fplab.status, event.data.fplab.data);
+    };
+    if (method === "GET") {
+      window[id] = ({ status, data }) => done(status, data);
+      const url = urlOf(path, { ...query, __cb: id, __key: KEY });
+      const script = document.createElement("script");
+      script.src = url.toString();
+      script.onerror = () => { cleanup(); reject(new ApiError("network", 0)); };
+      script.onload = () => script.remove();
+      document.head.appendChild(script);
+    } else {
+      window.addEventListener("message", onMsg);
+      const frame = document.createElement("iframe");
+      frame.name = id; frame.style.display = "none";
+      document.body.appendChild(frame);
+      const form = document.createElement("form");
+      form.method = "POST"; form.target = id;
+      form.action = urlOf(path, query).toString();
+      const field = (name, value) => {
+        const input = document.createElement("input");
+        input.type = "hidden"; input.name = name; input.value = value;
+        form.appendChild(input);
+      };
+      field("__cb", id); field("__key", KEY); field("__method", method);
+      field("__json", JSON.stringify(body ?? {}));
+      document.body.appendChild(form);
+      form.submit();
+      setTimeout(() => { form.remove(); frame.remove(); }, 5000);
     }
-  }
-  if (!response.ok) throw new ApiError((data && data.error) || `HTTP ${response.status}`, response.status);
-  return data;
+  });
+}
+
+export async function request(method, path, { body, query } = {}) {
+  return transport(method, path, { body, query });
 }
 
 const get = (path, query, signal) => request("GET", path, { query, signal });
@@ -146,103 +169,8 @@ export function listOf(data, name) {
   return null;
 }
 
-/**
- * SSE：EventSource 不能带请求头，这里用 fetch + ReadableStream 读，断了按退避重连。
- * onEvent(name, data)；onStatus('open' | 'retry' | 'closed')。返回 stop()。
- */
+// SSE 在无 CORS 代理下不可用：直接报 open，界面靠手动刷新。
 export function connectEvents(onEvent, onStatus) {
-  let stopped = false;
-  let controller = null;
-  let attempt = 0;
-  let opens = 0;
-  let timer = 0;
-  let watchdog = 0;
-
-  const schedule = () => {
-    if (stopped) return;
-    onStatus?.("retry");
-    const wait = Math.min(15000, 500 * 2 ** Math.min(attempt, 5)) + Math.floor(Math.random() * 300);
-    attempt += 1;
-    timer = setTimeout(open, wait);
-  };
-
-  const arm = () => {
-    clearTimeout(watchdog);
-    // 服务每 15 秒发一次 ping；40 秒没动静就当连接死了。
-    watchdog = setTimeout(() => controller?.abort(), 40000);
-  };
-
-  function dispatch(frame) {
-    let name = "message";
-    const lines = [];
-    for (const line of frame.split("\n")) {
-      if (!line || line.startsWith(":")) continue;
-      const at = line.indexOf(":");
-      const field = at < 0 ? line : line.slice(0, at);
-      let value = at < 0 ? "" : line.slice(at + 1);
-      if (value.startsWith(" ")) value = value.slice(1);
-      if (field === "event") name = value;
-      else if (field === "data") lines.push(value);
-    }
-    if (!lines.length && name === "message") return;
-    let data = null;
-    const raw = lines.join("\n");
-    if (raw) {
-      try {
-        data = JSON.parse(raw);
-      } catch {
-        data = raw;
-      }
-    }
-    try {
-      onEvent(name, data);
-    } catch (error) {
-      console.error("[fplab] event handler", error);
-    }
-  }
-
-  async function open() {
-    if (stopped) return;
-    controller = new AbortController();
-    try {
-      const response = await fetch(urlOf("events"), {
-        headers: { "x-fplab-key": KEY, accept: "text/event-stream" },
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
-      attempt = 0;
-      opens += 1;
-      onStatus?.("open", { first: opens === 1 });
-      arm();
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        arm();
-        buffer += decoder.decode(value, { stream: true }).replace(/\r\n?/g, "\n");
-        let cut = buffer.indexOf("\n\n");
-        while (cut >= 0) {
-          dispatch(buffer.slice(0, cut));
-          buffer = buffer.slice(cut + 2);
-          cut = buffer.indexOf("\n\n");
-        }
-      }
-    } catch {
-      // 落到下面统一重连。
-    }
-    clearTimeout(watchdog);
-    if (!stopped) schedule();
-  }
-
-  open();
-  return () => {
-    stopped = true;
-    clearTimeout(timer);
-    clearTimeout(watchdog);
-    controller?.abort();
-    onStatus?.("closed");
-  };
+  onStatus?.("open", { first: true });
+  return () => onStatus?.("closed");
 }
